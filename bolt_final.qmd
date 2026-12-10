@@ -1,0 +1,716 @@
+---
+title: "¿Por qué 0.11 segundos hacen a Usain Bolt el hombre más rápido de la historia?"
+subtitle: "EDA, estimación por intervalos, pruebas t, ANOVA, regresión, PCA y clusters con las mejores 1,000 marcas de 100 m"
+author: "Miguel Ángel Becerra Hernández
+Arthur Alonso Luna Santoyo
+Luis Manuel Duran Naches"
+date: today
+lang: es
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: true
+    code-tools: true
+    embed-resources: true
+    theme: cosmo
+execute:
+  message: false
+  warning: false
+---
+
+# Introducción y pregunta de investigación
+
+El 16 de agosto de 2009, en el Mundial de Berlín, Usain Bolt corrió los 100 metros en **9.58 segundos**. Ese tiempo sigue siendo el récord mundial. Las siguientes mejores marcas de la historia son 9.69 (Tyson Gay y Yohan Blake). La diferencia es de **apenas 0.11 segundos**, alrededor del 1 %.
+
+**Pregunta de investigación:** ¿una diferencia tan pequeña es realmente extraordinaria, o es una variación normal entre velocistas de élite? Para responderla aplicamos los métodos del curso: análisis exploratorio, intervalos de confianza, pruebas de hipótesis, ANOVA, regresión lineal, componentes principales y agrupamiento.
+
+**Datos:**
+
+| Base | Fuente | Contenido |
+|---|---|---|
+| `marcas_100m.csv` | World Athletics, lista histórica (*all-time*) de 100 m varonil | Las 1,000 mejores marcas de la historia con viento legal: atleta, país, fecha de nacimiento, viento, estadio y fecha |
+| `progresion_record.csv` | Curso de estadística de Stanford (Stats 101) | Progresión del récord mundial de 100 m desde 1912 |
+
+::: {.callout-note}
+## Consideraciones metodológicas
+
+1. **Muestra truncada.** La lista solo incluye marcas de 9.96 s o mejores. No es una muestra aleatoria de todas las carreras: es la cola más rápida de la distribución. Esto reduce la variación de los tiempos y, en la regresión, tiende a atenuar los coeficientes (problema de selección muestral).
+2. **Observaciones no independientes.** Un mismo atleta aparece varias veces (Powell 83 veces, Bolt 48). Esto se toma en cuenta al interpretar las pruebas y la regresión.
+3. **Significancia práctica.** En 100 m, una centésima de segundo separa medallas. Por eso interesa tanto si una diferencia es estadísticamente significativa como su tamaño en segundos.
+:::
+
+# Preprocesamiento
+
+## Paquetes
+
+```{r}
+#| label: setup
+library(tidyverse)
+library(knitr)
+library(kableExtra)
+library(broom)
+library(multcomp)
+library(factoextra)
+library(plotly)
+
+# Paquetes opcionales: si están instalados se usan; si no, el documento sigue sin ellos
+tiene_patchwork <- requireNamespace("patchwork", quietly = TRUE)
+tiene_sandwich  <- requireNamespace("sandwich",  quietly = TRUE) &&
+                   requireNamespace("lmtest",    quietly = TRUE)
+
+# Los CSV se buscan automáticamente en cualquier subcarpeta del proyecto
+buscar <- function(nombre) {
+  r <- list.files(".", pattern = paste0("^", nombre, "$"), recursive = TRUE, full.names = TRUE)
+  if (length(r) == 0) stop("No encuentro ", nombre, ". Ponlo en la carpeta del proyecto.")
+  r[1]
+}
+ruta_marcas     <- buscar("marcas_100m\\.csv")
+ruta_progresion <- buscar("progresion_record\\.csv")
+
+alpha <- 0.05
+rivales <- c("Usain Bolt", "Tyson Gay", "Yohan Blake", "Asafa Powell", "Justin Gatlin")
+
+tabla <- function(df, cap, dig = 3) {
+  kable(df, digits = dig, caption = cap) |>
+    kable_styling(bootstrap_options = c("striped", "hover", "condensed"), full_width = FALSE)
+}
+theme_set(theme_minimal(base_size = 12))
+color_bolt <- "#E69F00"
+```
+
+## Carga y limpieza
+
+Las fechas vienen en inglés ("16 AUG 2009"). Se convierten con una función propia para que funcione aunque la computadora esté configurada en español. Se calcula la **edad** de cada atleta el día de la carrera y la **época** de la marca.
+
+```{r}
+#| label: carga
+meses <- c(JAN = 1, FEB = 2, MAR = 3, APR = 4, MAY = 5, JUN = 6,
+           JUL = 7, AUG = 8, SEP = 9, OCT = 10, NOV = 11, DEC = 12)
+fecha_wa <- function(x) {
+  p <- str_split_fixed(str_squish(toupper(x)), " ", 3)
+  make_date(as.integer(p[, 3]), meses[p[, 2]], as.integer(p[, 1]))
+}
+
+marcas <- read_csv(ruta_marcas, show_col_types = FALSE) |>
+  rename(any_of(c(pais = "...6"))) |>
+  select(-any_of("...8")) |>
+  transmute(
+    atleta     = str_to_title(Competitor),
+    pais       = pais,
+    tiempo     = as.numeric(Mark),
+    viento     = as.numeric(WIND),
+    fecha      = fecha_wa(Date),
+    nacimiento = fecha_wa(DOB),
+    edad       = as.numeric(fecha - nacimiento) / 365.25,
+    anio       = year(fecha),
+    era        = cut(anio, breaks = c(-Inf, 1999, 2009, 2019, Inf),
+                     labels = c("Hasta 1999", "2000–2009", "2010–2019", "2020+")),
+    bolt       = as.integer(atleta == "Usain Bolt"),
+    estadio    = Venue
+  )
+
+progresion <- read_csv(ruta_progresion, show_col_types = FALSE) |>
+  mutate(fecha = as.Date(Date),
+         anio_dec = year(fecha) + (yday(fecha) - 1) / 365.25)
+
+tibble(
+  Concepto = c("Marcas", "Atletas distintos", "Países", "Periodo",
+               "Marcas de Bolt", "Rango de tiempos (s)", "Datos faltantes de edad"),
+  Valor = c(nrow(marcas), n_distinct(marcas$atleta), n_distinct(marcas$pais),
+            paste(min(marcas$anio), "–", max(marcas$anio)),
+            sum(marcas$bolt),
+            paste(min(marcas$tiempo), "–", max(marcas$tiempo)),
+            sum(is.na(marcas$edad)))
+) |> tabla("Resumen de la base")
+```
+
+# Análisis exploratorio de datos (EDA)
+
+## Distribución de las mejores marcas
+
+```{r}
+#| label: desc
+marcas |>
+  summarise(n = n(), Media = mean(tiempo), DE = sd(tiempo), Mín = min(tiempo),
+            P1 = quantile(tiempo, .01), Mediana = median(tiempo), Máx = max(tiempo)) |>
+  tabla("Estadística descriptiva de las 1,000 mejores marcas (segundos)")
+```
+
+```{r}
+#| label: fig-hist
+#| fig-cap: "Distribución de las 1,000 mejores marcas. La línea naranja es el 9.58 de Bolt"
+ggplot(marcas, aes(tiempo)) +
+  geom_histogram(binwidth = 0.01, fill = "grey60", color = "white") +
+  geom_vline(xintercept = 9.58, color = color_bolt, linewidth = 1.2) +
+  annotate("label", x = 9.60, y = 60, label = "Bolt\n9.58", hjust = 0, color = color_bolt) +
+  labs(x = "Tiempo en 100 m (s)", y = "Número de marcas")
+```
+
+**Interpretación.** La media de las 1,000 mejores marcas es 9.90 s y la desviación estándar es de solo **0.054 s**. Casi todas las marcas se amontonan entre 9.85 y 9.96. Solo el 1 % de las marcas baja de 9.75 y únicamente **cinco** bajan de 9.70: tres son de Bolt. El 9.58 aparece solo, muy a la izquierda, separado del resto por un hueco visible.
+
+## ¿Qué tan lejos está el 9.58? Puntaje z
+
+$$z = \frac{9.58 - \bar x}{s}$$
+
+```{r}
+#| label: z
+z_958 <- (9.58 - mean(marcas$tiempo)) / sd(marcas$tiempo)
+z_969 <- (9.69 - mean(marcas$tiempo)) / sd(marcas$tiempo)
+tibble(Marca = c("9.58 (Bolt)", "9.69 (Gay / Blake)"), z = c(z_958, z_969),
+       `Prob. normal de una marca igual o mejor` = pnorm(c(z_958, z_969))) |>
+  tabla("Puntaje z de las dos mejores marcas", dig = 6)
+```
+
+**Interpretación.** El 9.58 está a **casi 6 desviaciones estándar** por debajo de la media de la élite. Si los tiempos siguieran una distribución normal, una marca así tendría una probabilidad de aproximadamente 1 entre 760 millones. El 9.69 está a unas 4 desviaciones. Esta es la respuesta corta a la pregunta: **0.11 segundos parece poco, pero en una distribución tan apretada equivale a dos desviaciones estándar adicionales.** (La distribución real no es exactamente normal, porque la muestra está truncada, así que el número sirve como orden de magnitud, no como probabilidad exacta).
+
+## Bolt contra sus rivales
+
+```{r}
+#| label: fig-box-rivales
+#| fig-cap: "Marcas de Bolt y sus cuatro rivales principales. Rombo rojo = media"
+marcas |>
+  filter(atleta %in% rivales) |>
+  mutate(atleta = factor(atleta, levels = rivales)) |>
+  ggplot(aes(atleta, tiempo, fill = atleta == "Usain Bolt")) +
+  geom_boxplot(alpha = .6, outlier.shape = NA) +
+  geom_jitter(width = .15, size = 1.3, alpha = .6) +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "red") +
+  scale_fill_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey70"), guide = "none") +
+  labs(x = NULL, y = "Tiempo (s)")
+```
+
+**Interpretación.** Bolt no solo tiene la mejor marca: su caja completa está más abajo. Su media (9.84 s) es la más baja del grupo. Su caja es más alargada hacia abajo por sus tres marcas excepcionales (9.58, 9.63 y 9.69).
+
+## Marcas por país y por época
+
+```{r}
+#| label: fig-paises
+#| fig-cap: "Países con más marcas entre las 1,000 mejores de la historia"
+marcas |>
+  count(pais, sort = TRUE) |>
+  slice_head(n = 10) |>
+  ggplot(aes(n, fct_reorder(pais, n), fill = pais == "JAM")) +
+  geom_col() +
+  scale_fill_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey60"), guide = "none") +
+  labs(x = "Número de marcas", y = NULL)
+```
+
+```{r}
+#| label: fig-era
+#| fig-cap: "Distribución de las marcas por época. Línea discontinua = media general"
+ggplot(marcas, aes(era, tiempo, fill = era)) +
+  geom_boxplot(alpha = .6) +
+  geom_hline(yintercept = mean(marcas$tiempo), linetype = "dashed") +
+  stat_summary(fun = mean, geom = "point", shape = 23, size = 3, fill = "red") +
+  scale_fill_viridis_d(end = .85, guide = "none") +
+  labs(x = NULL, y = "Tiempo (s)")
+```
+
+**Interpretación.** Estados Unidos (435 marcas) y Jamaica (273) concentran más del 70 % de las mejores marcas de la historia. Por época, la mayoría de las marcas son de 2010 en adelante: hay más competencias, más atletas profesionales y mejor tecnología. Las marcas anteriores al 2000 son en promedio más lentas.
+
+## Progresión del récord mundial
+
+```{r}
+#| label: fig-progresion
+#| fig-cap: "Progresión del récord mundial de 100 m"
+ggplot(progresion, aes(anio_dec, Time)) +
+  geom_step(color = "grey50") +
+  geom_point(aes(color = Athlete == "Usain Bolt"), size = 2.5) +
+  scale_color_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey30"),
+                     labels = c("Otros", "Bolt"), name = NULL) +
+  labs(x = "Año", y = "Récord mundial (s)")
+```
+
+**Interpretación.** Durante décadas el récord bajó a pasos de centésimas. Bolt lo bajó tres veces entre 2008 y 2009 (9.72, 9.69 y 9.58), un salto de 0.16 s en 15 meses. La sección de regresión prueba formalmente si eso rompió la tendencia histórica.
+
+# Estimación por intervalos
+
+$$\bar x \pm t_{1-\alpha/2,\,n-1}\,\frac{s}{\sqrt n}$$
+
+```{r}
+#| label: ic
+ic <- function(x) {
+  n <- length(x); m <- mean(x); ee <- sd(x) / sqrt(n); tc <- qt(1 - alpha / 2, n - 1)
+  tibble(n = n, media = m, de = sd(x), li = m - tc * ee, ls = m + tc * ee)
+}
+
+ic_atletas <- marcas |>
+  filter(atleta %in% rivales) |>
+  group_by(atleta) |>
+  reframe(ic(tiempo)) |>
+  mutate(atleta = factor(atleta, levels = rivales))
+
+bind_rows(ic(marcas$tiempo) |> mutate(atleta = "Todas las marcas", .before = 1),
+          ic_atletas |> mutate(atleta = as.character(atleta))) |>
+  rename(Grupo = atleta, Media = media, DE = de, `Lím. inf.` = li, `Lím. sup.` = ls) |>
+  tabla("Intervalos de confianza al 95 % para el tiempo medio (s)")
+```
+
+```{r}
+#| label: fig-ic
+#| fig-cap: "Tiempo medio e IC 95 % por atleta. Línea discontinua = media de todas las marcas"
+ggplot(ic_atletas, aes(media, fct_rev(atleta), color = atleta == "Usain Bolt")) +
+  geom_vline(xintercept = mean(marcas$tiempo), linetype = "dashed") +
+  geom_pointrange(aes(xmin = li, xmax = ls), linewidth = 1) +
+  scale_color_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey40"), guide = "none") +
+  labs(x = "Tiempo medio (s)", y = NULL)
+```
+
+**Interpretación.** Con 95 % de confianza, el tiempo medio de una marca de élite está entre 9.898 y 9.904 s. Es un intervalo muy estrecho porque hay 1,000 datos. El intervalo de Bolt (9.820–9.867 s) queda completamente por debajo de la media general y no se encima con los de Blake ni Powell. Con el de Gatlin se toca apenas, y con el de Tyson Gay se encima bastante. En otras palabras, Bolt no fue rápido un día: **su nivel típico** era mejor que el de sus rivales.
+
+# Pruebas de hipótesis para dos medias
+
+Para cada rival $r$:
+
+$$H_0: \mu_{\text{Bolt}} = \mu_r \qquad \text{vs.} \qquad H_1: \mu_{\text{Bolt}} \neq \mu_r, \qquad \alpha = 0.05$$
+
+Se usa la prueba $t$ de **Welch**, que no supone varianzas iguales, y como respaldo la prueba de **Wilcoxon** (Mann-Whitney), que no supone normalidad.
+
+```{r}
+#| label: t-rivales
+t_bolt <- map_dfr(rivales[-1], \(r) {
+  d  <- marcas |> filter(atleta %in% c("Usain Bolt", r)) |>
+    mutate(grupo = factor(atleta, levels = c("Usain Bolt", r)))
+  tt <- t.test(tiempo ~ grupo, data = d, var.equal = FALSE)
+  wt <- wilcox.test(tiempo ~ grupo, data = d, exact = FALSE)
+  tibble(Rival = r,
+         `Media Bolt` = tt$estimate[1], `Media rival` = tt$estimate[2],
+         Diferencia = tt$estimate[1] - tt$estimate[2],
+         `IC inf.` = tt$conf.int[1], `IC sup.` = tt$conf.int[2],
+         t = tt$statistic, gl = tt$parameter, `p (Welch)` = tt$p.value,
+         `p (Wilcoxon)` = wt$p.value)
+}) |>
+  mutate(Decisión = if_else(`p (Welch)` < alpha, "Rechaza H0", "No rechaza H0"))
+
+tabla(t_bolt, "Prueba t de Welch: Bolt contra cada rival")
+```
+
+**Interpretación.**
+
+- **Contra Blake, Powell y Gatlin se rechaza $H_0$.** Bolt fue en promedio entre 0.035 y 0.05 s más rápido ($p$ entre 0.005 y 0.02), y Wilcoxon confirma el resultado.
+- **Contra Tyson Gay no se rechaza $H_0$** ($p \approx 0.23$). Su diferencia promedio es de solo 0.022 s. Gay fue el único rival a la altura del nivel típico de Bolt.
+
+Esto matiza la historia: **en su carrera promedio, Bolt no estaba a años luz de todos**. Lo que lo separa de la historia son sus días excepcionales. Eso es justo lo que mide la regresión.
+
+# ANOVA: ¿cambian los tiempos entre épocas?
+
+$$H_0: \mu_{\le 1999} = \mu_{2000s} = \mu_{2010s} = \mu_{2020+} \qquad \text{vs.} \qquad H_1: \text{al menos una media es distinta}$$
+
+```{r}
+#| label: anova
+modelo_era <- aov(tiempo ~ era, data = marcas)
+summary(modelo_era)
+
+marcas |>
+  group_by(Época = era) |>
+  summarise(n = n(), Media = mean(tiempo), DE = sd(tiempo), Mejor = min(tiempo)) |>
+  tabla("Tiempos por época")
+
+tibble(Prueba = c("Shapiro-Wilk (residuos)", "Bartlett (varianzas)", "Kruskal-Wallis"),
+       `p-valor` = c(shapiro.test(residuals(modelo_era))$p.value,
+                     bartlett.test(tiempo ~ era, marcas)$p.value,
+                     kruskal.test(tiempo ~ era, marcas)$p.value)) |>
+  tabla("Supuestos y prueba no paramétrica", dig = 6)
+```
+
+```{r}
+#| label: tukey
+tukey_era <- glht(modelo_era, linfct = mcp(era = "Tukey"))
+summary(tukey_era)
+
+letras <- cld(tukey_era)$mcletters$Letters
+pos <- marcas |> group_by(era) |> summarise(y = min(tiempo) - 0.02) |>
+  mutate(letra = letras[as.character(era)])
+
+ggplot(marcas, aes(era, tiempo, fill = era)) +
+  geom_boxplot(alpha = .6) +
+  geom_text(data = pos, aes(y = y, label = letra), size = 5, fontface = "bold") +
+  scale_fill_viridis_d(end = .85, guide = "none") +
+  labs(x = NULL, y = "Tiempo (s)", title = "Letras de Tukey: épocas con la misma letra no difieren")
+```
+
+**Interpretación.**
+
+- El ANOVA rechaza $H_0$ ($F \approx 10.1$, $p < 0.001$), y Kruskal-Wallis lo confirma.
+- Los residuos no son normales (la muestra está cortada en 9.96) y las varianzas difieren. Por eso Kruskal-Wallis es la prueba de referencia.
+- Tukey muestra que las **marcas anteriores al 2000** son más lentas que las de todas las demás épocas (9.92 s en promedio). Además, la época **2000–2009, la de Bolt, es la más rápida en promedio** (9.89 s) y es significativamente más rápida que 2010–2019.
+- El dato clave: **la época 2020+, con los "super-spikes" de placa de carbono, no es más rápida en promedio que la de Bolt** (no hay diferencia significativa con 2000–2009). Su mejor marca es 9.75. La tecnología no ha bastado para alcanzarlo.
+
+# Regresión lineal: el "efecto Bolt"
+
+## Especificación
+
+$$\text{tiempo}_i = \beta_0 + \beta_1\,\text{viento}_i + \beta_2\,\text{edad}_i + \beta_3\,\text{edad}_i^2 + \sum_e \gamma_e\,\text{época}_{e,i} + \beta_4\,\text{Bolt}_i + \varepsilon_i$$
+
+- **Viento:** más viento a favor, menos tiempo.
+- **Edad y edad²:** capturan que los velocistas mejoran, llegan a un pico y luego empeoran.
+- **Época:** variables dummy; la categoría base es "Hasta 1999".
+- **Bolt:** variable dummy que vale 1 en las carreras de Bolt. Su coeficiente es la ventaja de Bolt **manteniendo constantes** el viento, la edad y la época (*ceteris paribus*).
+
+```{r}
+#| label: regresion
+datos_reg <- marcas |> filter(!is.na(edad))
+
+m0 <- lm(tiempo ~ viento + edad + I(edad^2) + era, data = datos_reg)
+m1 <- lm(tiempo ~ viento + edad + I(edad^2) + era + bolt, data = datos_reg)
+
+coef_tabla <- function(m) {
+  if (tiene_sandwich) {
+    ct <- lmtest::coeftest(m, vcov = sandwich::vcovHC(m, type = "HC1"))
+    tibble(Variable = rownames(ct), Coeficiente = ct[, 1], `EE robusto (HC1)` = ct[, 2],
+           t = ct[, 3], `p-valor` = ct[, 4])
+  } else {
+    tidy(m) |> transmute(Variable = term, Coeficiente = estimate, `EE (MCO)` = std.error,
+                         t = statistic, `p-valor` = p.value)
+  }
+}
+
+coef_tabla(m1) |> tabla("Modelo con efecto Bolt (errores estándar robustos a heterocedasticidad)", dig = 4)
+
+tibble(Modelo = c("Sin dummy de Bolt", "Con dummy de Bolt"),
+       `R²` = c(summary(m0)$r.squared, summary(m1)$r.squared),
+       `R² ajustado` = c(summary(m0)$adj.r.squared, summary(m1)$adj.r.squared),
+       n = c(nobs(m0), nobs(m1))) |>
+  tabla("Ajuste de los modelos")
+
+edad_pico <- -coef(m0)["edad"] / (2 * coef(m0)["I(edad^2)"])
+cat(sprintf("Edad pico estimada: %.1f años\n", edad_pico))
+```
+
+
+**Interpretación de los coeficientes:**
+
+- **Efecto Bolt ≈ −0.064 s.** Con el mismo viento, la misma edad y en la misma época, una carrera de Bolt es en promedio 0.064 s más rápida que la de cualquier otro atleta de élite. Es altamente significativo ($t \approx -5.5$ con errores robustos; $p < 0.001$). Dentro de la élite, donde la desviación estándar es 0.054 s, es más de una desviación completa.
+- **Viento ≈ −0.007 s por cada m/s.** Es negativo y significativo, como se esperaba. Es menor que lo que reporta la biomecánica (alrededor de 0.05 s por m/s), porque la muestra truncada atenúa el coeficiente.
+- **Edad pico ≈ 28 años.** El coeficiente de edad es negativo y el de edad² positivo: los velocistas mejoran hasta los 28 años y después empeoran. Bolt corrió su 9.58 a los 22.
+- **Épocas:** todas las posteriores a 1999 son entre 0.02 y 0.03 s más rápidas que la base.
+- **R² bajo (≈ 5 %).** Es normal: todas las marcas están entre 9.58 y 9.96, así que queda poca variación por explicar. El objetivo del modelo no es predecir, sino medir el efecto Bolt *ceteris paribus*.
+
+## El argumento central: el residuo del 9.58
+
+Se usa el modelo **sin** la dummy de Bolt. La pregunta es: dado su viento (+0.9 m/s), su edad (22.99 años) y la época (2009), ¿qué tiempo predecía el modelo para esa carrera, y qué tan lejos quedó la realidad?
+
+```{r}
+#| label: residuo
+diag_m0 <- datos_reg |>
+  mutate(predicho = fitted(m0), residuo = residuals(m0),
+         r_student = rstudent(m0), cook = cooks.distance(m0))
+
+diag_m0 |>
+  arrange(r_student) |>
+  slice_head(n = 8) |>
+  select(Atleta = atleta, Fecha = fecha, Tiempo = tiempo, Viento = viento,
+         Predicho = predicho, Residuo = residuo, `Residuo estudentizado` = r_student,
+         `Distancia de Cook` = cook) |>
+  tabla("Las 8 carreras más rápidas de lo que predice el modelo")
+```
+
+```{r}
+#| label: fig-residuos
+#| fig-cap: "Residuos estudentizados contra valores ajustados. Bolt en naranja"
+ggplot(diag_m0, aes(predicho, r_student)) +
+  geom_hline(yintercept = c(-3, 0, 3), linetype = c("dashed", "solid", "dashed"), color = "grey50") +
+  geom_point(alpha = .4) +
+  geom_point(data = filter(diag_m0, bolt == 1), color = color_bolt, size = 2.5) +
+  geom_text(data = filter(diag_m0, tiempo == 9.58), aes(label = "9.58"),
+            vjust = -1, color = color_bolt, fontface = "bold") +
+  labs(x = "Tiempo predicho (s)", y = "Residuo estudentizado")
+```
+
+**Interpretación.** Para las condiciones de Berlín 2009, el modelo predecía un tiempo de **9.89 s**. Bolt corrió 9.58: **0.31 segundos mejor** de lo esperado. Su residuo estudentizado es de **−6.0**: es la carrera más atípica de las 1,000, y por mucho. La segunda es otra de Bolt (9.63 en Londres 2012, −5.1). Con la regla habitual de que un residuo con $|r| > 3$ es atípico, el 9.58 lo es al doble. También tiene la mayor distancia de Cook de toda la muestra: esta sola carrera influye en la regresión más que cualquier otra.
+
+**Conclusión de esta sección:** el 9.58 no se explica por viento favorable, edad o tecnología de la época. Es estadísticamente extraordinario.
+
+## Diagnósticos del modelo
+
+```{r}
+#| label: diagnosticos
+# Breusch-Pagan (implementación base): regresión auxiliar de e² sobre las X
+X <- model.matrix(m0)
+e2 <- residuals(m0)^2
+bp_lm <- nobs(m0) * summary(lm(e2 ~ X[, -1]))$r.squared
+bp_p  <- pchisq(bp_lm, df = ncol(X) - 1, lower.tail = FALSE)
+
+# VIF manual para las variables continuas
+vif_manual <- function(var, datos) {
+  otras <- setdiff(c("viento", "edad", "edad2"), var)
+  d <- datos |> mutate(edad2 = edad^2)
+  1 / (1 - summary(lm(reformulate(otras, var), data = d))$r.squared)
+}
+
+tibble(Diagnóstico = c("Breusch-Pagan (homocedasticidad)", "Shapiro-Wilk (normalidad)",
+                       "VIF viento", "VIF edad", "VIF edad²"),
+       Valor = c(bp_lm, shapiro.test(residuals(m0))$statistic,
+                 vif_manual("viento", datos_reg), vif_manual("edad", datos_reg),
+                 vif_manual("edad2", datos_reg)),
+       `p-valor` = c(bp_p, shapiro.test(residuals(m0))$p.value, NA, NA, NA)) |>
+  tabla("Diagnósticos del modelo sin dummy de Bolt", dig = 4)
+```
+
+```{r}
+#| label: fig-diag
+#| fig-height: 4
+#| fig-cap: "Gráficas de diagnóstico del modelo"
+par(mfrow = c(1, 2)); plot(m0, which = 1:2); par(mfrow = c(1, 1))
+```
+
+**Interpretación.**
+
+- **Heterocedasticidad:** Breusch-Pagan rechaza la varianza constante ($p < 0.001$). Por eso se reportan errores estándar robustos (HC1). No se agrupan por atleta porque la dummy de Bolt identifica a un solo atleta, y en ese caso los errores agrupados no son confiables para su coeficiente.
+- **Normalidad:** se rechaza, sobre todo por la cola izquierda (las marcas de Bolt) y el corte de la muestra en 9.96. Con 999 observaciones, la inferencia sobre los coeficientes sigue siendo válida por el teorema central del límite.
+- **Multicolinealidad:** los VIF de edad y edad² son altos. Es esperado, porque una variable es el cuadrado de la otra, y no afecta al coeficiente de Bolt ni al de viento.
+- **Selección muestral:** la muestra está truncada en 9.96 s. La regresión por MCO en una muestra truncada da coeficientes sesgados hacia cero, así que los efectos verdaderos del viento y la edad probablemente son mayores. Una extensión natural sería un modelo de regresión truncada.
+
+## Prueba de Chow: ¿Bolt rompió la tendencia del récord?
+
+Se ajusta la tendencia del récord mundial desde 1968, cuando empezó el cronometraje electrónico (antes los tiempos se medían a mano, en décimas), y se prueba si la relación cambió a partir de 2008:
+
+$$\text{récord}_t = \beta_0 + \beta_1\,\text{año}_t + u_t$$
+
+$$F = \frac{(SCR_{\text{total}} - SCR_1 - SCR_2)/k}{(SCR_1 + SCR_2)/(n - 2k)}$$
+
+```{r}
+#| label: chow
+prog_e <- progresion |> filter(anio_dec >= 1968)
+corte  <- 2008
+
+scr <- function(d) sum(residuals(lm(Time ~ anio_dec, data = d))^2)
+scr_total <- scr(prog_e)
+scr_1     <- scr(filter(prog_e, anio_dec <  corte))
+scr_2     <- scr(filter(prog_e, anio_dec >= corte))
+k <- 2; n <- nrow(prog_e)
+F_chow <- ((scr_total - scr_1 - scr_2) / k) / ((scr_1 + scr_2) / (n - 2 * k))
+p_chow <- pf(F_chow, k, n - 2 * k, lower.tail = FALSE)
+
+tend_pre <- lm(Time ~ anio_dec, data = filter(prog_e, anio_dec < corte))
+pred_2009 <- predict(tend_pre, newdata = tibble(anio_dec = 2009.62))
+anio_958  <- (9.58 - coef(tend_pre)[1]) / coef(tend_pre)[2]
+
+tibble(Concepto = c("Observaciones (récords desde 1968)", "F de Chow", "p-valor",
+                    "Pendiente antes de Bolt (s por década)",
+                    "Récord que predecía la tendencia para agosto de 2009",
+                    "Año en que la tendencia habría llegado a 9.58"),
+       Valor = c(n, F_chow, p_chow, coef(tend_pre)[2] * 10, pred_2009, anio_958)) |>
+  tabla("Prueba de Chow con corte en 2008", dig = 4)
+```
+
+```{r}
+#| label: fig-chow
+#| fig-cap: "Tendencia del récord hasta 2007 (línea gris extendida) contra los récords de Bolt"
+ggplot(prog_e, aes(anio_dec, Time)) +
+  geom_abline(intercept = coef(tend_pre)[1], slope = coef(tend_pre)[2],
+              linetype = "dashed", color = "grey50") +
+  geom_point(aes(color = anio_dec >= corte), size = 3) +
+  scale_color_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey30"),
+                     labels = c("Antes de 2008", "Bolt"), name = NULL) +
+  scale_x_continuous(limits = c(1968, 2042)) +
+  annotate("text", x = anio_958, y = 9.58, label = paste0("La tendencia llegaba a 9.58\nhasta ~", round(anio_958)),
+           hjust = 1.05, size = 3.5) +
+  labs(x = "Año", y = "Récord mundial (s)")
+```
+
+**Interpretación.** Desde 1968 el récord bajaba a un ritmo de unas **0.06 s por década**. Con esa tendencia, en agosto de 2009 el récord "esperado" era de 9.76 s, y no se habría llegado a 9.58 sino hasta alrededor de **2040**. La prueba de Chow rechaza que una sola recta describa todo el periodo ($F \approx 17$, $p < 0.001$): **con Bolt hay un cambio estructural**. Bolt adelantó unas tres décadas la evolución del récord.
+
+*Limitación:* después del corte solo hay tres récords, todos de Bolt. La prueba es ilustrativa; el argumento principal es el residuo del 9.58 en la regresión.
+
+# Análisis de componentes principales (PCA)
+
+## Perfil de cada velocista
+
+Para comparar atletas (no carreras), se construye un perfil de cada velocista con al menos 10 marcas en la lista (25 atletas):
+
+| Variable | Qué mide |
+|---|---|
+| `n` | Número de marcas en el top 1,000 (constancia) |
+| `mejor` | Mejor marca personal |
+| `media` | Tiempo medio |
+| `de` | Desviación estándar de sus tiempos |
+| `sub985` | % de sus marcas por debajo de 9.85 s |
+| `viento` | Viento medio en sus marcas |
+| `edad_mejor` | Edad al correr su mejor marca |
+| `anios` | Años entre su primera y su última marca en la lista (longevidad) |
+
+```{r}
+#| label: perfiles
+perfiles <- marcas |>
+  group_by(atleta) |>
+  filter(n() >= 10) |>
+  summarise(n = n(), mejor = min(tiempo), media = mean(tiempo), de = sd(tiempo),
+            sub985 = 100 * mean(tiempo < 9.85), viento = mean(viento),
+            edad_mejor = edad[which.min(tiempo)], anios = max(anio) - min(anio) + 1) |>
+  arrange(mejor)
+
+tabla(perfiles, "Perfil de los velocistas con al menos 10 marcas", dig = 2) |>
+  row_spec(which(perfiles$atleta == "Usain Bolt"), bold = TRUE, background = "#FFF3D6")
+
+X_perf <- perfiles |> select(-atleta) |> as.data.frame()
+rownames(X_perf) <- perfiles$atleta
+```
+
+## Estimación
+
+```{r}
+#| label: pca
+pca <- prcomp(X_perf, center = TRUE, scale. = TRUE)
+get_eigenvalue(pca) |>
+  as_tibble(rownames = "Componente") |>
+  rename(Eigenvalor = eigenvalue, `% varianza` = variance.percent,
+         `% acumulado` = cumulative.variance.percent) |>
+  tabla("Eigenvalores y varianza explicada")
+```
+
+```{r}
+#| label: fig-scree
+fviz_eig(pca, addlabels = TRUE, barfill = "grey50", barcolor = NA, main = NULL)
+```
+
+```{r}
+#| label: loadings
+pca$rotation[, 1:2] |> as_tibble(rownames = "Variable") |>
+  tabla("Cargas de los dos primeros componentes")
+```
+
+```{r}
+#| label: fig-pca-var
+fviz_pca_var(pca, col.var = "contrib", repel = TRUE,
+             gradient.cols = c("grey70", "steelblue", color_bolt)) + labs(title = NULL)
+```
+
+```{r}
+#| label: fig-contrib
+c1 <- fviz_contrib(pca, choice = "var", axes = 1, fill = "grey50", color = NA) + labs(title = "CP1")
+c2 <- fviz_contrib(pca, choice = "var", axes = 2, fill = "grey50", color = NA) + labs(title = "CP2")
+if (tiene_patchwork) print(patchwork::wrap_plots(c1, c2)) else { print(c1); print(c2) }
+```
+
+```{r}
+#| label: fig-biplot
+#| fig-height: 7
+#| fig-cap: "Biplot de los velocistas. Bolt en naranja"
+fviz_pca_biplot(pca, repel = TRUE, col.var = "grey40", labelsize = 3,
+                col.ind = factor(ifelse(rownames(X_perf) == "Usain Bolt", "Bolt", "Otros")),
+                palette = c(color_bolt, "grey30"), legend.title = NULL) +
+  labs(title = NULL)
+```
+
+```{r}
+#| label: fig-plotly
+scores <- as_tibble(pca$x[, 1:2]) |> mutate(atleta = rownames(X_perf))
+p_int <- ggplot(scores, aes(PC1, PC2, text = atleta, color = atleta == "Usain Bolt")) +
+  geom_hline(yintercept = 0, color = "grey80") + geom_vline(xintercept = 0, color = "grey80") +
+  geom_point(size = 3) +
+  scale_color_manual(values = c(`TRUE` = color_bolt, `FALSE` = "grey40"), guide = "none")
+ggplotly(p_int, tooltip = "text")
+```
+
+**Interpretación.**
+
+- **CP1 (≈ 52 % de la varianza): "nivel de élite".** Junta mejor marca, tiempo medio, porcentaje de marcas por debajo de 9.85 y dispersión. En un extremo están los atletas más rápidos y con más carreras sobresalientes; en el otro, los que apenas entran a la lista.
+- **CP2 (≈ 22 %): "longevidad".** Lo dominan los años en la lista, la edad al correr su mejor marca y el número de marcas. Separa a los atletas de carrera larga (Gatlin, Powell) de los jóvenes recientes (Kishane Thompson).
+- **Bolt es el punto más extremo del CP1** (puntaje ≈ −4.9, contra −2.9 del siguiente, Tyson Gay). Tiene la mejor marca, la media más baja y la mayor dispersión, porque sus días buenos eran mucho mejores que sus días normales.
+- Los signos de las cargas pueden salir invertidos según la versión de R. Lo que importa es qué variables quedan juntas y quién queda en cada extremo.
+
+# Agrupamiento (clusters)
+
+¿Forma Bolt un grupo propio, o pertenece a un grupo de velocistas parecidos?
+
+```{r}
+#| label: clus-datos
+X_clus <- scale(X_perf)
+dist_e <- dist(X_clus)
+```
+
+## ¿Cuántos grupos?
+
+```{r}
+#| label: fig-nbclust
+#| fig-height: 4
+set.seed(123)
+g1 <- fviz_nbclust(X_clus, kmeans, method = "wss", k.max = 8, nstart = 25) + labs(title = "Codo")
+g2 <- fviz_nbclust(X_clus, kmeans, method = "silhouette", k.max = 8, nstart = 25) + labs(title = "Silueta")
+if (tiene_patchwork) print(patchwork::wrap_plots(g1, g2)) else { print(g1); print(g2) }
+```
+
+**Interpretación.** La silueta es máxima con 2 grupos (élite contra el resto), y el codo se suaviza hacia 4. Usamos **4 grupos** porque permiten distinguir generaciones y tipos de velocista.
+
+## Agrupamiento jerárquico (Ward.D2)
+
+```{r}
+#| label: fig-dend
+#| fig-height: 7
+hc <- hclust(dist_e, method = "ward.D2")
+fviz_dend(hc, k = 4, cex = 0.8, k_colors = "jco", rect = TRUE, rect_border = "jco",
+          rect_fill = TRUE, horiz = TRUE, main = "Dendrograma Ward.D2 (k = 4)")
+grp_ward <- cutree(hc, k = 4)
+```
+
+```{r}
+#| label: ward-tabla
+tibble(Cluster = grp_ward, atleta = names(grp_ward)) |>
+  group_by(Cluster) |>
+  summarise(n = n(), Atletas = paste(sort(atleta), collapse = ", ")) |>
+  tabla("Grupos con Ward.D2 (k = 4)")
+
+grp5 <- cutree(hc, k = 5)
+grupo_bolt5 <- names(grp5)[grp5 == grp5["Usain Bolt"]]
+cat("Con k = 5, el grupo de Bolt queda formado por:", paste(grupo_bolt5, collapse = " y "), "\n")
+```
+
+## K-medias
+
+```{r}
+#| label: kmeans
+set.seed(123)
+km4 <- kmeans(X_clus, centers = 4, nstart = 25)
+fviz_cluster(km4, data = X_clus, palette = "jco", ellipse.type = "convex",
+             repel = TRUE, ggtheme = theme_bw(), main = "K-medias (k = 4)")
+
+perfiles |>
+  mutate(cluster = factor(km4$cluster[atleta])) |>
+  group_by(Cluster = cluster) |>
+  summarise(Atletas = paste(atleta, collapse = ", "), across(n:anios, mean)) |>
+  tabla("Perfil promedio de cada grupo (k-medias)", dig = 2)
+```
+
+## ¿Qué tan lejos está Bolt de todos?
+
+```{r}
+#| label: distancia-media
+as.matrix(dist_e) |>
+  as_tibble(rownames = "atleta") |>
+  pivot_longer(-atleta, values_to = "d") |>
+  filter(atleta != name) |>
+  group_by(Atleta = atleta) |>
+  summarise(`Distancia media al resto` = mean(d)) |>
+  arrange(desc(`Distancia media al resto`)) |>
+  slice_head(n = 5) |>
+  tabla("Los 5 velocistas más distintos del resto (perfil estandarizado)")
+```
+
+**Interpretación.**
+
+- Con 4 grupos, Ward.D2 pone a Bolt junto con **Tyson Gay, Asafa Powell y Justin Gatlin**: la "generación dorada" de 2008–2012, el grupo de mejores marcas y mayor longevidad. K-medias da un grupo muy parecido y suma a Yohan Blake.
+- Al pasar a 5 grupos, Bolt se separa con **Tyson Gay** como único compañero. Es el mismo resultado de la prueba t: Gay fue el único rival a su nivel típico.
+- **Bolt es el velocista con mayor distancia media al resto** (≈ 5.8, contra un promedio de ≈ 3.7). No queda como un grupo de uno solo, pero sí es el punto más alejado de todos.
+
+**Lectura económica de los clusters:** el resultado se parece a un mercado con una "superestrella" (como en la economía de las superestrellas de Rosen). Bolt pertenece al grupo de élite, pero dentro de él ocupa una posición extrema que nadie más alcanza.
+
+# Conclusiones
+
+1. **La diferencia es mínima en segundos, pero enorme en estadística.** Entre las 1,000 mejores marcas, la desviación estándar es de solo 0.054 s. El 9.58 está a casi **6 desviaciones estándar** de la media de la élite.
+2. **Bolt fue mejor también en su nivel típico.** Su intervalo de confianza queda por debajo de la media general, y su media es significativamente menor que la de Blake, Powell y Gatlin. Solo Tyson Gay estaba a su altura en promedio.
+3. **La tecnología no lo explica.** El ANOVA muestra que la época de los super-spikes (2020+) no es más rápida que la de Bolt.
+4. **El 9.58 no se explica por viento, edad ni época.** El modelo predecía 9.89 s para esa carrera; Bolt corrió 0.31 s mejor (residuo estudentizado de −6, el mayor de la muestra). *Ceteris paribus*, las carreras de Bolt son 0.064 s más rápidas que las de cualquier otro velocista de élite.
+5. **Bolt rompió la tendencia histórica.** La prueba de Chow detecta un cambio estructural: con la tendencia anterior, el récord no habría llegado a 9.58 sino hasta alrededor de 2040.
+6. **En el perfil multivariado,** Bolt es el punto más extremo del PCA y el velocista más distinto del resto. Pertenece a la generación dorada (Gay, Powell, Gatlin), pero en una posición que nadie más ocupa.
+
+**Limitaciones:** la muestra está truncada en 9.96 s (selección muestral), las marcas de un mismo atleta no son independientes y la prueba de Chow tiene muy pocos datos después del corte. Una extensión sería usar datos de todas las carreras (no solo las mejores) y los parciales cada 10 m para modelar la velocidad máxima.
+
+# Información de la sesión
+
+```{r}
+#| label: session
+sessionInfo()
+```
